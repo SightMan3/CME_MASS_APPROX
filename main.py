@@ -6,7 +6,7 @@ from astropy.io import fits
 import numpy as np
  
 from sunpy.net import Fido, attrs as a
-from compute_mass import event_mass, plot_curve
+from compute_mass import event_mass, plot_curve, clean
 import shutil
  
 def fetch(start, end, out_dir, clean=True):
@@ -34,11 +34,18 @@ def usable(paths, want="L05"):
             continue
         if d.shape != (1024, 1024) or not np.isfinite(d).any():
             continue
+
+        if (d == 0).sum() > 0.001 * d.size:      # >~1000 zero pixels
+            continue
         med = np.nanmedian(d)
         is_l05 = med > 1.0          # raw DN ~1e3; MSB ~1e-11
         if (want == "L05") == is_l05:
             out.append(p)
-    return sorted(out)
+
+    exps = np.array([fits.getheader(p).get('EXPTIME', np.nan) for p in out])
+    med = np.nanmedian(exps)
+    keep = np.abs(exps - med) < 0.05 * med      # within 5% of the median
+    return [p for p, k in zip(out, keep) if k]
 
 def run(onset, root, hours_after=12, pre_hours=2):
     onset = datetime.fromisoformat(onset)
@@ -58,11 +65,16 @@ def run(onset, root, hours_after=12, pre_hours=2):
  
     if not pre or not frames:
         raise RuntimeError(f"missing data: {len(pre)} pre, {len(frames)} frames")
- 
-    return event_mass(pre[-1], frames, d / "mass")
+
+
+    result = event_mass(pre[-1], frames, d / "mass")
+
+    return result
 
 
 result = run('2017-07-23T04:48:00', "./event01")
+
+
 plot_curve(result, save_to="mass_curve.png")
 print(f"\nmass = {result['plateau_mass_g']:.3e} g "f"(plateau reached: {result['plateau_reached']})")
 print(f"{result['smooth_plateau_max']:.3e} g (smoothed)")

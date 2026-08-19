@@ -189,17 +189,6 @@ def clean(masses, k=5, thresh=3):
     mad = np.median(np.abs(resid - np.median(resid)))
     bad = np.abs(resid) > thresh * 1.4826 * mad
 
-    ###
-    # DEBUG
-    ###
-    bad_idx = np.where(bad)[0]
-    for i in bad_idx:
-        h = fits.getheader(frames[i])
-        print(frames[i].name, h.get('EXPTIME'), h.get('NAXIS1'), h.get('LEBXSUM'))
-    ###
-    # DEBUG
-    ###
-
     out = m.copy()
     out[bad] = med[bad]          # or np.nan to leave gaps
     return out, bad
@@ -267,7 +256,7 @@ def plot_curve(result, save_to=None):
     ax.set_xlabel("frame index")
     ax.set_ylabel("CME mass (g)")
     ax.set_title(
-        f"plateau = {result['plateau_mass_g']:.2e} g"
+        f"plateau = {result['smooth_plateau_max']:.2e} g"
         f"{'' if result['plateau_reached'] else '  (NOT reached)'}"
     )
     fig.tight_layout()
