@@ -1,0 +1,24 @@
+==========================================================
+ERROR STATISTICS  (n = 46 of 53)
+==========================================================
+
+Ratio (mine / CDAW):
+  median          1.019
+  geometric mean  1.033   <- systematic bias
+  16-84 pct       0.59 - 1.95
+  min / max       0.28 / 5.45
+
+Log10 ratio:
+  mean            +0.014
+  std             0.285   <- scatter (dex)
+  MAD             0.172
+
+After bias correction:
+  1-sigma factor  1.93x
+  within 2x       76%
+  within 3x       89%
+
+Median abs. relative error: 39%
+
+Plateau reached: 28/46
+Corr(speed, |log ratio|): +0.04

@@ -13,14 +13,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from main import fetch, usable
-from compute_mass import event_mass
+from CME_MASS_APPROX_PACKAGE.main import fetch, usable
+from CME_MASS_APPROX_PACKAGE.compute_mass import event_mass
 
 FIELDS = ["date", "time", "speed", "width", "cdaw_mass", "my_mass",
-          "ratio", "log_ratio", "n_frames", "plateau_reached", "status"]
+          "ratio", "log_ratio", "n_frames", "plateau_reached", 'flagged', "status"]
 
 
-def process(onset, root, hours_after=12, pre_hours=2):
+def process(onset, root, cdaw_central_pa, cdaw_width, hours_after=12, pre_hours=6):
     """Download, filter, compute. Returns (mass, n_frames, plateau_reached)."""
     d = Path(root) / onset.strftime("event_%Y%m%d_%H%M")
 
@@ -37,7 +37,11 @@ def process(onset, root, hours_after=12, pre_hours=2):
     if not pre or not frames:
         raise RuntimeError(f"no data: {len(pre)} pre, {len(frames)} frames")
 
-    r = event_mass(pre[-1], frames, mass_dir, verbose=False)
+    r = event_mass(
+        pre[-1], 
+        frames, mass_dir, cdaw_central_pa=cdaw_central_pa, cdaw_width=cdaw_width, 
+        verbose=False
+        )
     mass = r.get("smooth_plateau_max", r["plateau_mass_g"])
     return mass, len(frames), r["plateau_reached"]
 
@@ -61,13 +65,14 @@ def run_batch(csv_in, root, csv_out):
             if (ev.Date, ev.Time) in done:
                 continue
 
-            onset = datetime.fromisoformat(f"{ev.Date}T{ev.Time}")
+            fixed_datetime = f"{ev.Date}T{ev.Time}".replace('/', '-')
+            onset = datetime.fromisoformat(fixed_datetime)
             print(f"\n[{n}/{len(df)}] {onset}  CDAW={ev.Mass:.2e} g")
 
-            row = {"date": ev.Date, "time": ev.Time, "speed": ev.Linear_Speed,
-                   "width": ev.Width, "cdaw_mass": ev.Mass}
+            row = {"date": ev.Date, "time": ev.Time, "speed": ev.Linear_Speed, "Central_PA": ev.Central_PA,
+                   "width": ev.Width, "cdaw_mass": ev.Mass, "flagged": ev.get("mass_flagged", None)}
             try:
-                mass, nf, flat = process(onset, root)
+                mass, nf, flat = process(onset, root, cdaw_central_pa=ev.Central_PA, cdaw_width=ev.Width)
                 row.update(my_mass=mass, n_frames=nf, plateau_reached=flat,
                            ratio=mass / ev.Mass,
                            log_ratio=np.log10(mass / ev.Mass) if mass > 0 else np.nan,

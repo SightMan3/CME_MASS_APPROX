@@ -6,7 +6,7 @@ from astropy.io import fits
 import numpy as np
  
 from sunpy.net import Fido, attrs as a
-from compute_mass import event_mass, plot_curve, clean
+from CME_MASS_APPROX_PACKAGE.compute_mass import event_mass, plot_curve, clean
 import shutil
  
 def fetch(start, end, out_dir, clean=True):
@@ -47,7 +47,7 @@ def usable(paths, want="L05"):
     keep = np.abs(exps - med) < 0.05 * med      # within 5% of the median
     return [p for p, k in zip(out, keep) if k]
 
-def run(onset, root, hours_after=12, pre_hours=2):
+def run(onset, root, cdaw_central_pa, cdaw_width, hours_after=12, pre_hours=2):
     onset = datetime.fromisoformat(onset)
     d = Path(root) / onset.strftime("event_%Y%m%d_%H%M")
 
@@ -67,17 +67,17 @@ def run(onset, root, hours_after=12, pre_hours=2):
         raise RuntimeError(f"missing data: {len(pre)} pre, {len(frames)} frames")
 
 
-    result = event_mass(pre[-1], frames, d / "mass")
+    result = event_mass(pre[-1], frames, d / "mass", cdaw_central_pa=cdaw_central_pa, cdaw_width=cdaw_width)
 
     return result
 
 
-result = run('2017-07-23T04:48:00', "./event01")
+# result = run('2017-07-23T04:48:00', "./event01")
 
 
-plot_curve(result, save_to="mass_curve.png")
-print(f"\nmass = {result['plateau_mass_g']:.3e} g "f"(plateau reached: {result['plateau_reached']})")
-print(f"{result['smooth_plateau_max']:.3e} g (smoothed)")
+# plot_curve(result, save_to="mass_curve.png")
+# print(f"\nmass = {result['plateau_mass_g']:.3e} g "f"(plateau reached: {result['plateau_reached']})")
+# print(f"{result['smooth_plateau_max']:.3e} g (smoothed)")
 
 
 # d = fits.getdata("event01/event_20150621_0235/pre_event/35424519.fts")

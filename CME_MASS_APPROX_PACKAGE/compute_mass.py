@@ -22,15 +22,127 @@ import tempfile
 import numpy as np
 from astropy.io import fits
 
-from SSW_bridge import _run_progress
-from c3_prep import build_geometry, find_plateau, despike
+from CME_MASS_APPROX_PACKAGE.SSW_bridge import _run_progress
 
 import subprocess
 from tqdm import tqdm
 from scipy.signal import savgol_filter
-
+from dataclasses import dataclass
 
 from scipy.ndimage import median_filter
+
+#----------------------------------------------------------------------
+# C3 prep
+#----------------------------------------------------------------------
+R_SUN_KM = 6.957e5
+
+
+# ----------------------------------------------------------------------
+# 1. Header -> geometry
+# ----------------------------------------------------------------------
+
+@dataclass
+class C3Geometry:
+    """Per-event geometry, derived once from a reference header."""
+    shape: tuple
+    center_x: float          # 0-based pixel
+    center_y: float          # 0-based pixel
+    arcsec_per_pixel: float
+    rsun_arcsec: float
+    r_arcsec: np.ndarray     # radius of every pixel, arcsec
+    theta: np.ndarray        # position angle, [0, 2pi)
+    r_rsun: np.ndarray       # radius in solar radii
+
+    @property
+    def km_per_pixel(self):
+        """Plate scale at the plane of sky (1 AU distance)."""
+        return self.arcsec_per_pixel * 725.27  # km per arcsec at 1 AU
+
+
+def build_geometry(header):
+    """
+    Derive pixel geometry from a LASCO FITS header.
+
+    Uses CRPIX/CDELT/RSUN rather than assuming a 1024x1024 frame centred at
+    (512, 512) -- C3 ships both full-res and 2x2-binned, and the true Sun
+    centre is offset from the frame centre.
+    """
+    naxis1 = int(header["NAXIS1"])
+    naxis2 = int(header["NAXIS2"])
+
+    # FITS CRPIX is 1-based; numpy is 0-based.
+    center_x = float(header.get("CRPIX1", naxis1 / 2 + 0.5)) - 1.0
+    center_y = float(header.get("CRPIX2", naxis2 / 2 + 0.5)) - 1.0
+
+    arcsec_per_pixel = abs(float(header.get("CDELT1", 56.0)))
+
+    # RSUN in LASCO headers is the solar radius in arcsec.
+    rsun_arcsec = float(header.get("RSUN", 960.0))
+
+    y_idx, x_idx = np.indices((naxis2, naxis1))
+    x_arcsec = (x_idx - center_x) * arcsec_per_pixel
+    # y increases downward in array order -> flip so theta is sky-standard.
+    y_arcsec = (center_y - y_idx) * arcsec_per_pixel
+
+    r_arcsec = np.hypot(x_arcsec, y_arcsec)
+    theta = np.mod(np.arctan2(y_arcsec, x_arcsec), 2 * np.pi)
+
+    return C3Geometry(
+        shape=(naxis2, naxis1),
+        center_x=center_x,
+        center_y=center_y,
+        arcsec_per_pixel=arcsec_per_pixel,
+        rsun_arcsec=rsun_arcsec,
+        r_arcsec=r_arcsec,
+        theta=theta,
+        r_rsun=r_arcsec / rsun_arcsec,
+    )
+
+
+
+def despike(image, size=3):
+    """
+    Remove cosmic-ray hits (sharp single-pixel spikes). Replaces only pixels
+    that deviate hard from their local median, so real CME structure survives.
+    """
+    finite = np.nan_to_num(image, nan=0.0)
+    med = median_filter(finite, size=size)
+    resid = finite - med
+    scale = np.nanstd(resid)
+    spikes = np.abs(resid) > 5 * scale
+    out = image.copy()
+    out[spikes] = med[spikes]
+    return out
+
+
+
+
+def find_plateau(sums, tol=0.20):
+    """
+    Locate the saturation plateau: the maximum stable value before the curve
+    declines (material leaving the FOV).
+
+    Returns (value, index, reached_plateau). `reached_plateau` is False when
+    the curve never flattens -- flag those events, as fast/wide CMEs can exit
+    C3 before saturating, and a non-flattening curve can also mean the data
+    is not linearly calibrated.
+    """
+    sums = np.asarray(sums, dtype=float)
+    if sums.size < 3:
+        return np.nan, -1, False
+
+    peak_idx = int(np.nanargmax(sums))
+    peak_val = sums[peak_idx]
+
+    # Plateau if neighbours sit within tol of the peak.
+    lo = max(0, peak_idx - 1)
+    hi = min(sums.size - 1, peak_idx + 1)
+    neighbours = sums[lo:hi + 1]
+    flat = np.all(np.abs(neighbours - peak_val) < tol * abs(peak_val))
+
+    return peak_val, peak_idx, bool(flat)
+
+
 
 # ----------------------------------------------------------------------
 # IDL side
@@ -122,7 +234,7 @@ def run_mass_images(pre_event_file, frame_files, outdir, env=None,
 # Python side: mask, sum, curve
 # ----------------------------------------------------------------------
 
-def build_event_mask(reference_mass_file, r_min_rsun=3.7, r_max_rsun=30.0):
+def build_event_mask(reference_mass_file, central_pa, width, r_min_rsun=3.7, r_max_rsun=30.0):
     """
     One fixed mask for the whole event, from the first mass image's header.
 
@@ -141,7 +253,23 @@ def build_event_mask(reference_mass_file, r_min_rsun=3.7, r_max_rsun=30.0):
     half_min = min(geom.shape) / 2.0
     corners = geom.r_arcsec > (half_min * geom.arcsec_per_pixel)
 
-    return (occulter | outer | corners), geom
+    # mask everything except the halo if halo is not HALO.
+    # Using Central PA to get center angle and width of the CME, then masking everything outside that range.
+
+    outside_wedge = np.zeros(geom.theta.shape, dtype=bool)
+
+    if (central_pa is not None and np.isfinite(central_pa)
+            and width is not None and np.isfinite(width) and width < 360):
+
+        # geom.theta: CCW from +x (solar west). CDAW PA: CCW from solar
+        # north toward east.  PA = theta - 90 deg.
+        theta_pa = np.mod(np.rad2deg(geom.theta) - 90.0, 360.0)
+
+        # wrap-safe angular separation, then cut outside the padded wedge
+        sep = np.abs(np.mod(theta_pa - central_pa + 180.0, 360.0) - 180.0)
+        outside_wedge = sep > (width / 2.0 + 15.0)  # 15 deg padding to catch halo edges
+
+    return (occulter | outer | corners | outside_wedge), geom
 
 
 def frame_mass(mass_file, mask=None, do_despike=True, clip_negative=True):
@@ -193,7 +321,7 @@ def clean(masses, k=5, thresh=3):
     out[bad] = med[bad]          # or np.nan to leave gaps
     return out, bad
 
-def event_mass(pre_event_file, frame_files, outdir, env=None,
+def event_mass(pre_event_file, frame_files, outdir, cdaw_central_pa, cdaw_width, env=None,
                r_min_rsun=3.7, r_max_rsun=30.0, verbose=True):
     """
     End-to-end mass for one CME event.
@@ -211,11 +339,14 @@ def event_mass(pre_event_file, frame_files, outdir, env=None,
     if not mass_files:
         raise RuntimeError("c3_massimg produced no output -- check the log.")
 
-    mask, geom = build_event_mask(mass_files[0], r_min_rsun, r_max_rsun)
+    mask, geom = build_event_mask(mass_files[0], cdaw_central_pa, cdaw_width, r_min_rsun, r_max_rsun)
     times, masses = mass_curve(mass_files, mask=mask)
     plateau, idx, flat = find_plateau(masses)
 
-    smooth = savgol_filter(masses, window_length=21, polyorder=3)
+    masses_c, _ = clean(masses)
+
+    w = min(21, len(masses_c) if len(masses_c) % 2 else len(masses_c) - 1)
+    smooth = savgol_filter(masses_c, window_length=max(w, 5), polyorder=3) if len(masses_c) >= 5 else masses_c
     smooth_plateau, smooth_idx, smooth_flat = find_plateau(smooth)
 
     if verbose:
@@ -233,10 +364,11 @@ def event_mass(pre_event_file, frame_files, outdir, env=None,
         "mask": mask,
         "times": times,
         "masses": masses,
+        "masses_clean": masses_c,
         "smooth_plateau_max": smooth_plateau,
         "plateau_mass_g": plateau,
         "plateau_index": idx,
-        "plateau_reached": flat,
+        "plateau_reached": smooth_flat,
     }
 
 
@@ -244,12 +376,11 @@ def plot_curve(result, save_to=None):
     """Quick look at mass(t). The plateau should be visibly flat."""
     import matplotlib.pyplot as plt
 
-    masses = result["masses"]
-    clean_masses, bad_masses = clean(masses)
-    smooth = savgol_filter(clean_masses, window_length=21, polyorder=3)
+    masses = result["masses_clean"]
+    smooth = savgol_filter(masses, window_length=21, polyorder=3)
     fig, ax = plt.subplots(figsize=(8, 4.5))
     ax.plot(range(len(masses)), masses, "o-", lw=1.5, ms=4)
-    ax.plot(range(len(clean_masses)), clean_masses, "o-", lw=1.5, ms=4, color="orange")
+    ax.plot(range(len(result["masses"])), result["masses"], "o-", lw=1.5, ms=4, color="orange")
     ax.plot(range(len(smooth)), smooth, "-", lw=2, color="red")
     ax.axhline(result["plateau_mass_g"], ls="--", lw=1, color="grey")
     ax.axvline(result["plateau_index"], ls=":", lw=1, color="grey")
@@ -267,14 +398,14 @@ def plot_curve(result, save_to=None):
     return fig
 
 
-if __name__ == "__main__":
-    import sys
+# if __name__ == "__main__":
+#     import sys
 
-    if len(sys.argv) < 4:
-        print("Usage: python mass_pipeline.py <pre_event.fts> <frames_dir> <outdir>")
-        sys.exit(1)
+#     if len(sys.argv) < 4:
+#         print("Usage: python mass_pipeline.py <pre_event.fts> <frames_dir> <outdir>")
+#         sys.exit(1)
 
-    pre = sys.argv[1]
-    frames = sorted(Path(sys.argv[2]).glob("*.fts"))
-    result = event_mass(pre, frames, sys.argv[3])
-    plot_curve(result, save_to="mass_curve.png")
+#     pre = sys.argv[1]
+#     frames = sorted(Path(sys.argv[2]).glob("*.fts"))
+#     result = event_mass(pre, frames, sys.argv[3])
+#     plot_curve(result, save_to="mass_curve.png")
